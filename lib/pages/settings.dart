@@ -494,7 +494,7 @@ class SettingsPageState extends State<SettingsPage> {
         screenWidth >= kLargeScreenWidthBreakpoint && !sp.alwaysUsePhoneLayout;
 
     final List<_SettingsCategory> categoriesList = [
-      _SettingsCategory(
+      const _SettingsCategory(
         key: 'thorPacks',
         title: 'Packs',
         icon: Icons.inventory_2_rounded,
