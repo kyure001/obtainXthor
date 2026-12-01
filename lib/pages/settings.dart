@@ -498,7 +498,7 @@ class SettingsPageState extends State<SettingsPage> {
         key: 'thorPacks',
         title: 'Packs',
         icon: Icons.inventory_2_rounded,
-        widget: const PacksSettingsSection(),
+        widget: PacksSettingsSection(),
       ),
       _SettingsCategory(
         key: 'updates',
