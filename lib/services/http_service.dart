@@ -13,6 +13,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:easy_localization/easy_localization.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:obtainium/custom_errors.dart';
@@ -58,6 +59,114 @@ class HttpService {
 
   static void setDefaultCertificatePinning(bool enabled) {
     defaultCertificatePinning = enabled;
+  }
+
+  static const MethodChannel _userCaStoreChannel = MethodChannel(
+    'dev.imranr.obtainium/user_ca_store',
+  );
+
+  /// Filename in the app data directory caching user-installed CA PEM bytes so
+  /// headless WorkManager isolates (which do not attach `MainActivity`'s
+  /// channels) can honour the user CA setting too.
+  static const String userCaCacheFileName = 'user_ca_certs.pem';
+
+  /// The `useAndroidCertStore` setting, pushed here by SettingsProvider so
+  /// `dart:io` clients can opt into trusting user-installed Android CAs.
+  static bool defaultUseAndroidCertStore = false;
+  static Uint8List? _userCaPemBytes;
+  static SecurityContext? _userCaSecurityContext;
+
+  @visibleForTesting
+  static bool get hasLoadedUserCaContext => _userCaSecurityContext != null;
+
+  static Future<Uint8List?> _loadUserCaPemFromPlatform() async {
+    if (!Platform.isAndroid) return null;
+    try {
+      return await _userCaStoreChannel.invokeMethod<Uint8List>(
+        'getUserCaCertificatesPem',
+      );
+    } on PlatformException {
+      return null;
+    } on MissingPluginException {
+      return null;
+    }
+  }
+
+  /// Applies the opt-in Android user-CA trust setting.
+  ///
+  /// When [enabled] is true, reads user-installed CAs from Android's
+  /// `AndroidCAStore` via `UserCaStoreChannel` (caching them under
+  /// [cacheDirPath] for headless WorkManager isolates) and builds a reusable
+  /// [SecurityContext] that adds those CAs on top of Dart's bundled roots.
+  /// Pinned hosts still build their own isolated [SecurityContext].
+  static Future<void> configureUserCaStore({
+    required bool enabled,
+    String? cacheDirPath,
+    Future<Uint8List?> Function()? loadUserCaPem,
+  }) async {
+    defaultUseAndroidCertStore = enabled;
+    final File? cacheFile = cacheDirPath != null && cacheDirPath.isNotEmpty
+        ? File('$cacheDirPath/$userCaCacheFileName')
+        : null;
+    if (!enabled) {
+      _userCaPemBytes = null;
+      _userCaSecurityContext = null;
+      if (cacheFile != null) {
+        try {
+          if (cacheFile.existsSync()) {
+            cacheFile.deleteSync();
+          }
+        } on FileSystemException {
+          // Ignore cache cleanup errors.
+        }
+      }
+      return;
+    }
+
+    final Uint8List? platformBytes =
+        await (loadUserCaPem ?? _loadUserCaPemFromPlatform)();
+    Uint8List? effectiveBytes;
+    if (platformBytes != null) {
+      effectiveBytes = platformBytes.isNotEmpty ? platformBytes : null;
+      if (cacheFile != null) {
+        try {
+          if (effectiveBytes != null) {
+            await cacheFile.writeAsBytes(effectiveBytes, flush: true);
+          } else if (cacheFile.existsSync()) {
+            cacheFile.deleteSync();
+          }
+        } on FileSystemException {
+          // Caching is best-effort for WorkManager isolates.
+        }
+      }
+    } else if (cacheFile != null) {
+      try {
+        if (cacheFile.existsSync()) {
+          final Uint8List cachedBytes = await cacheFile.readAsBytes();
+          if (cachedBytes.isNotEmpty) {
+            effectiveBytes = cachedBytes;
+          }
+        }
+      } on FileSystemException {
+        effectiveBytes = null;
+      }
+    }
+
+    if (effectiveBytes == null) {
+      _userCaPemBytes = null;
+      _userCaSecurityContext = null;
+      return;
+    }
+
+    try {
+      final SecurityContext context = SecurityContext(withTrustedRoots: true);
+      context.setTrustedCertificatesBytes(effectiveBytes);
+      _userCaPemBytes = effectiveBytes;
+      _userCaSecurityContext = context;
+    } on TlsException {
+      _userCaPemBytes = null;
+      _userCaSecurityContext = null;
+    }
   }
 
   final Duration responseTimeout;
@@ -108,11 +217,25 @@ class HttpService {
               data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
         ));
     securityContext.setTrustedCertificatesBytes(cert);
+    if (defaultUseAndroidCertStore && _userCaPemBytes != null) {
+      try {
+        securityContext.setTrustedCertificatesBytes(_userCaPemBytes!);
+      } on TlsException {
+        // Ignore unparseable user CAs so RuStore still connects.
+      }
+    }
     return securityContext;
   }
 
   HttpClient createHttpClient(bool insecure) {
-    final client = HttpClient()..connectionTimeout = sourceConnectionTimeout;
+    final SecurityContext? activeContext = defaultUseAndroidCertStore
+        ? _userCaSecurityContext
+        : null;
+    final client =
+        (activeContext != null
+              ? HttpClient(context: activeContext)
+              : HttpClient())
+          ..connectionTimeout = sourceConnectionTimeout;
     if (insecure) {
       client.badCertificateCallback = (
         X509Certificate cert,
@@ -369,10 +492,21 @@ class HttpService {
   ///
   /// ObtainX divergence (#344): upstream maps every 403 and 429 to a rate
   /// limit and assumes a wait when the host gives none. Here a 403 is a rate
-  /// limit only when something says so, and a rate limit with no retry time
-  /// says that instead of naming a number the host never sent.
+  /// limit only when something says so, a Cloudflare bot challenge
+  /// (`cf-mitigated: challenge`) reports as [BotVerificationError] (still a
+  /// [RateLimitError] for backoff, with its own message), and a rate limit
+  /// with no retry time says that instead of naming a number the host never
+  /// sent.
   ObtainiumError getHttpError(http.Response res) {
     if (res.statusCode == 404) return NoReleasesError();
+
+    final bool isCloudflareChallenge =
+        (res.statusCode == 403 || res.statusCode == 503) &&
+        res.headers['cf-mitigated']?.toLowerCase().trim() == 'challenge';
+    if (isCloudflareChallenge) {
+      final String host = res.request?.url.host ?? '';
+      return BotVerificationError(host.isNotEmpty ? host : 'Cloudflare');
+    }
 
     final reasonLower = res.reasonPhrase?.toLowerCase() ?? '';
     final body = res.body;
@@ -380,12 +514,11 @@ class HttpService {
         ? body.substring(0, 1000).toLowerCase()
         : body.toLowerCase();
     // A plain 403 is a refusal, and waiting won't lift it. It counts as a
-    // throttle only with a retry time, a spent quota or a Cloudflare challenge.
+    // throttle only with a retry time or a spent quota.
     final bool throttled403 =
         res.statusCode == 403 &&
         (res.headers['retry-after'] != null ||
-            res.headers['x-ratelimit-remaining']?.trim() == '0' ||
-            res.headers['cf-mitigated']?.toLowerCase().trim() == 'challenge');
+            res.headers['x-ratelimit-remaining']?.trim() == '0');
     final isRateLimit =
         res.statusCode == 429 ||
         throttled403 ||
@@ -408,6 +541,35 @@ class HttpService {
       // Lets callers tell a transient server error from a rejected request.
       data: {'statusCode': res.statusCode},
     );
+  }
+
+  /// Maps a failed streamed [HttpClientResponse] (probes and file downloads)
+  /// to an [ObtainiumError], surfacing Cloudflare bot challenges as
+  /// [BotVerificationError] instead of a bare status reason like "Forbidden".
+  static ObtainiumError errorForFailedStreamResponse(
+    HttpClientResponse response,
+    Uri finalUri, {
+    String? contextUrl,
+  }) {
+    final bool isCloudflareChallenge =
+        (response.statusCode == 403 || response.statusCode == 503) &&
+        response.headers.value('cf-mitigated')?.toLowerCase().trim() ==
+            'challenge';
+    if (isCloudflareChallenge) {
+      final String host = finalUri.host;
+      return BotVerificationError(host.isNotEmpty ? host : 'Cloudflare')
+          .withUrlContext(contextUrl);
+    }
+    return ObtainiumError(
+      response.reasonPhrase.isNotEmpty
+          ? response.reasonPhrase
+          : tr(
+              'errorWithHttpStatusCode',
+              args: [response.statusCode.toString()],
+            ),
+      code: 'HTTP_ERROR',
+      data: <String, dynamic>{'statusCode': response.statusCode},
+    ).withUrlContext(contextUrl);
   }
 }
 

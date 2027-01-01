@@ -9,6 +9,7 @@ import 'package:obtainium/pages/app.dart';
 import 'package:obtainium/providers/apps_provider.dart';
 import 'package:obtainium/providers/settings_provider.dart';
 import 'package:obtainium/providers/source_provider.dart';
+import 'package:obtainium/providers/update_history_provider.dart';
 import 'package:obtainium/services/bulk_scan_cache.dart';
 import 'package:obtainium/store_source_icons.dart';
 import 'package:obtainium/theme.dart';
@@ -20,7 +21,7 @@ class _Apps extends ChangeNotifier implements AppsProvider {
   @override
   final AppListings apps = AppListings();
   @override
-  final Map<String, ({String? title, String message})> appPageErrors = {};
+  final Map<String, AppPageError> appPageErrors = {};
   // The app page's Downgrade gate asks the app's installer (v1.7.4 D13,
   // getInstaller(app)), which reads the global install method from here.
   @override
@@ -30,6 +31,18 @@ class _Apps extends ChangeNotifier implements AppsProvider {
   dynamic noSuchMethod(Invocation invocation) {
     return super.noSuchMethod(invocation);
   }
+}
+
+class _EmptyUpdateHistory extends UpdateHistoryProvider {
+  @override
+  Future<List<UpdateHistoryEntry>> getEntries({
+    String? query,
+    String? packageId,
+    String? listingKey,
+    UpdateHistoryTrigger? trigger,
+    UpdateHistoryEventType? eventType,
+    int? limit,
+  }) async => const <UpdateHistoryEntry>[];
 }
 
 class _InstalledPackage extends PackageInfo {
@@ -211,6 +224,9 @@ void main() {
           providers: [
             ChangeNotifierProvider<AppsProvider>.value(value: provider),
             ChangeNotifierProvider<SettingsProvider>.value(value: settings),
+            ChangeNotifierProvider<UpdateHistoryProvider>(
+              create: (_) => _EmptyUpdateHistory(),
+            ),
           ],
           // The app theme, so snackbars float with the app's insets.
           child: MaterialApp(
@@ -289,6 +305,9 @@ void main() {
         providers: [
           ChangeNotifierProvider<AppsProvider>.value(value: provider),
           ChangeNotifierProvider<SettingsProvider>.value(value: settings),
+          ChangeNotifierProvider<UpdateHistoryProvider>(
+            create: (_) => _EmptyUpdateHistory(),
+          ),
         ],
         child: MaterialApp(
           theme: buildObtainiumTheme(const ColorScheme.light(), null),
@@ -340,6 +359,9 @@ void main() {
           providers: [
             ChangeNotifierProvider<AppsProvider>.value(value: provider),
             ChangeNotifierProvider<SettingsProvider>.value(value: settings),
+            ChangeNotifierProvider<UpdateHistoryProvider>(
+              create: (_) => _EmptyUpdateHistory(),
+            ),
           ],
           child: MaterialApp(home: AppPage(appId: model.id)),
         ),
@@ -418,6 +440,9 @@ void main() {
             providers: [
               ChangeNotifierProvider<AppsProvider>.value(value: provider),
               ChangeNotifierProvider<SettingsProvider>.value(value: settings),
+              ChangeNotifierProvider<UpdateHistoryProvider>(
+                create: (_) => _EmptyUpdateHistory(),
+              ),
             ],
             child: MaterialApp(home: AppPage(appId: model.id)),
           ),
@@ -488,6 +513,9 @@ void main() {
           providers: [
             ChangeNotifierProvider<AppsProvider>.value(value: provider),
             ChangeNotifierProvider<SettingsProvider>.value(value: settings),
+            ChangeNotifierProvider<UpdateHistoryProvider>(
+              create: (_) => _EmptyUpdateHistory(),
+            ),
           ],
           child: MaterialApp(home: AppPage(appId: model.id)),
         ),
@@ -532,6 +560,9 @@ void main() {
         providers: [
           ChangeNotifierProvider<AppsProvider>.value(value: provider),
           ChangeNotifierProvider<SettingsProvider>.value(value: settings),
+          ChangeNotifierProvider<UpdateHistoryProvider>(
+            create: (_) => _EmptyUpdateHistory(),
+          ),
         ],
         child: MaterialApp(home: AppPage(appId: model.id)),
       ),
@@ -588,6 +619,9 @@ void main() {
         providers: [
           ChangeNotifierProvider<AppsProvider>.value(value: provider),
           ChangeNotifierProvider<SettingsProvider>.value(value: settings),
+          ChangeNotifierProvider<UpdateHistoryProvider>(
+            create: (_) => _EmptyUpdateHistory(),
+          ),
         ],
         child: MaterialApp(home: AppPage(appId: model.listingKey)),
       ),
@@ -649,6 +683,9 @@ void main() {
         providers: [
           ChangeNotifierProvider<AppsProvider>.value(value: provider),
           ChangeNotifierProvider<SettingsProvider>.value(value: settings),
+          ChangeNotifierProvider<UpdateHistoryProvider>(
+            create: (_) => _EmptyUpdateHistory(),
+          ),
         ],
         child: MaterialApp(home: AppPage(appId: fdroidListing.listingKey)),
       ),
@@ -700,6 +737,9 @@ void main() {
         providers: [
           ChangeNotifierProvider<AppsProvider>.value(value: provider),
           ChangeNotifierProvider<SettingsProvider>.value(value: settings),
+          ChangeNotifierProvider<UpdateHistoryProvider>(
+            create: (_) => _EmptyUpdateHistory(),
+          ),
         ],
         child: MaterialApp(
           theme: buildObtainiumTheme(const ColorScheme.light(), null),
@@ -750,6 +790,9 @@ void main() {
         providers: [
           ChangeNotifierProvider<AppsProvider>.value(value: provider),
           ChangeNotifierProvider<SettingsProvider>.value(value: settings),
+          ChangeNotifierProvider<UpdateHistoryProvider>(
+            create: (_) => _EmptyUpdateHistory(),
+          ),
         ],
         child: MaterialApp(
           theme: buildObtainiumTheme(const ColorScheme.light(), null),
@@ -792,6 +835,9 @@ void main() {
         providers: [
           ChangeNotifierProvider<AppsProvider>.value(value: provider),
           ChangeNotifierProvider<SettingsProvider>.value(value: settings),
+          ChangeNotifierProvider<UpdateHistoryProvider>(
+            create: (_) => _EmptyUpdateHistory(),
+          ),
         ],
         child: MaterialApp(
           theme: buildObtainiumTheme(const ColorScheme.light(), null),
@@ -822,4 +868,214 @@ void main() {
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  App appWithCodes({
+    required String installed,
+    required String latest,
+    required int installedCode,
+    required int latestCode,
+    String versionDetection = 'auto',
+  }) {
+    const String assetName = 'com.amaze.fileutilities_144.apk';
+    const String assetUrl =
+        'https://f-droid.org/repo/com.amaze.fileutilities_144.apk';
+    return App(
+      id: 'com.amaze.fileutilities',
+      url: 'https://f-droid.org/packages/com.amaze.fileutilities',
+      author: 'Team Amaze',
+      name: 'Amaze Utilities',
+      installedVersion: installed,
+      latestVersion: latest,
+      apkUrls: const [MapEntry(assetName, assetUrl)],
+      preferredApkIndex: 0,
+      apkSizeBytes: 37 * 1024 * 1024,
+      additionalSettings: {
+        'trackOnly': false,
+        'versionDetection': versionDetection,
+        observedPackageIdKey: 'com.amaze.fileutilities',
+        observedVersionNameKey: installed,
+        observedVersionCodeKey: installedCode,
+        sourceVersionCodesKey: {
+          'sourceUrl': 'https://f-droid.org/packages/com.amaze.fileutilities',
+          'overrideSource': null,
+          'version': latest,
+          'codes': {assetName: latestCode},
+          'assetUrls': {assetName: assetUrl},
+        },
+      },
+    );
+  }
+
+  test('versionCodesForDisplay disambiguates equal versionNames with differing codes', () {
+    expect(
+      versionCodesForDisplay(
+        appWithCodes(
+          installed: '1.94',
+          latest: '1.94',
+          installedCode: 140,
+          latestCode: 144,
+        ),
+      ),
+      (installedCode: 140, latestCode: 144),
+    );
+    expect(
+      versionCodesForDisplay(
+        appWithCodes(
+          installed: '1.94',
+          latest: '1.94',
+          installedCode: 144,
+          latestCode: 140,
+        ),
+      ),
+      (installedCode: 144, latestCode: 140),
+    );
+    expect(
+      versionCodesForDisplay(
+        appWithCodes(
+          installed: '1.94',
+          latest: '1.94',
+          installedCode: 144,
+          latestCode: 144,
+        ),
+      ),
+      isNull,
+    );
+    expect(
+      versionCodesForDisplay(
+        appWithCodes(
+          installed: '1.93',
+          latest: '1.94',
+          installedCode: 140,
+          latestCode: 144,
+        ),
+      ),
+      isNull,
+    );
+    expect(
+      versionCodesForDisplay(
+        appWithCodes(
+          installed: '140',
+          latest: '144',
+          installedCode: 140,
+          latestCode: 144,
+          versionDetection: 'versionCode',
+        ),
+      ),
+      isNull,
+    );
+  });
+
+  testWidgets(
+    'AppPage shows versionCodes and explanation when selectedApkCode decides an update',
+    (tester) async {
+      final settings = SettingsProvider()..prefs = preferences;
+      Localization.load(
+        const Locale('en'),
+        translations: Translations(translations),
+      );
+      final provider = _Apps()..settingsProvider = settings;
+      final model = appWithCodes(
+        installed: '1.94',
+        latest: '1.94',
+        installedCode: 140,
+        latestCode: 144,
+      );
+      provider.apps[model.id] = AppInMemory(
+        model,
+        null,
+        const _InstalledPackage('1.94', 140),
+        icon,
+      );
+      addTearDown(provider.dispose);
+      addTearDown(settings.dispose);
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(480, 1600);
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider<AppsProvider>.value(value: provider),
+            ChangeNotifierProvider<SettingsProvider>.value(value: settings),
+            ChangeNotifierProvider<UpdateHistoryProvider>(
+              create: (_) => _EmptyUpdateHistory(),
+            ),
+          ],
+          child: MaterialApp(
+            theme: buildObtainiumTheme(const ColorScheme.light(), null),
+            home: AppPage(appId: model.id),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+
+      expect(find.text(tr('updateAvailable')), findsOneWidget);
+      expect(
+        find.text(tr('version_selected_apk_code_older_detail')),
+        findsOneWidget,
+      );
+      expect(find.text('1.94 (140)'), findsOneWidget);
+      expect(find.text('1.94 (144)'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'AppPage shows versionCodes and explanation when installed versionCode is newer',
+    (tester) async {
+      final settings = SettingsProvider()..prefs = preferences;
+      Localization.load(
+        const Locale('en'),
+        translations: Translations(translations),
+      );
+      final provider = _Apps()..settingsProvider = settings;
+      final model = appWithCodes(
+        installed: '1.94',
+        latest: '1.94',
+        installedCode: 144,
+        latestCode: 140,
+      );
+      provider.apps[model.id] = AppInMemory(
+        model,
+        null,
+        const _InstalledPackage('1.94', 144),
+        icon,
+      );
+      addTearDown(provider.dispose);
+      addTearDown(settings.dispose);
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(480, 1600);
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider<AppsProvider>.value(value: provider),
+            ChangeNotifierProvider<SettingsProvider>.value(value: settings),
+            ChangeNotifierProvider<UpdateHistoryProvider>(
+              create: (_) => _EmptyUpdateHistory(),
+            ),
+          ],
+          child: MaterialApp(
+            theme: buildObtainiumTheme(const ColorScheme.light(), null),
+            home: AppPage(appId: model.id),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+
+      expect(find.text(tr('newerOnDevice')), findsOneWidget);
+      expect(
+        find.text(tr('version_selected_apk_code_newer_detail')),
+        findsOneWidget,
+      );
+      expect(find.text('1.94 (144)'), findsOneWidget);
+      expect(find.text('1.94 (140)'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
 }

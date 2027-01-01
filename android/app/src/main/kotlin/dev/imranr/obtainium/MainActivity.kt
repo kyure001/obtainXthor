@@ -63,7 +63,6 @@ private const val CHANNEL = "dev.imranr.obtainium/installer"
 private const val EXTERNAL_INSTALL_CHANNEL = "dev.imranr.obtainium/external_install"
 private const val DEVICE_APPS_CHANNEL = "dev.imranr.obtainium/device_apps"
 private const val POWER_CHANNEL = "dev.imranr.obtainium/power"
-private const val STORAGE_CHANNEL = "dev.imranr.obtainium/storage"
 private const val SHARE_CHANNEL = "dev.imranr.obtainium/share"
 private const val NOTIFICATIONS_CHANNEL = "dev.imranr.obtainium/notifications"
 private const val DIAGNOSTICS_CHANNEL = "dev.imranr.obtainium/diagnostics"
@@ -326,6 +325,7 @@ class MainActivity : FlutterActivity() {
     private var updateCheckForegroundServiceHolds = 0
     private var openPersistedDocumentTreeResult: MethodChannel.Result? = null
     private var shareChannel: MethodChannel? = null
+    private var deviceAppsChannel: MethodChannel? = null
     private var initialSharedTextConsumed = false
     private var pendingSharedText: String? = null
 
@@ -334,9 +334,6 @@ class MainActivity : FlutterActivity() {
     // main thread stays responsive; results are posted back on the main looper
     // (a MethodChannel.Result must be answered on the platform thread).
     private val deviceAppsExecutor: ExecutorService = Executors.newSingleThreadExecutor()
-    // Off-main-thread executor for SAF operations (e.g. DocumentsContract.deleteDocument)
-    // so slow content providers cannot block the platform main thread and cause an ANR.
-    private val storageExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -479,6 +476,34 @@ class MainActivity : FlutterActivity() {
         }, FOCUS_REGAIN_SETTLE_MS)
     }
 
+    /// Launches external activities (URLs, deep links, App Manager, system
+    /// Settings, etc.) in their own task so they appear separately from ObtainX
+    /// in Android Recents instead of stacking inside ObtainX's task.
+    ///
+    /// Covers every non-result launch originating from MainActivity — including
+    /// Flutter plugins such as url_launcher and android_intent_plus — without
+    /// affecting startActivityForResult() flows (SAF folder picker, battery
+    /// optimization prompt), internal ObtainX activities, system share sheets
+    /// (ACTION_CHOOSER), or Chrome Custom Tabs.
+    override fun startActivity(intent: Intent, options: Bundle?) {
+        val adjustedIntent =
+            if (shouldLaunchExternalInNewTask(intent)) {
+                Intent(intent).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            } else {
+                intent
+            }
+        super.startActivity(adjustedIntent, options)
+    }
+
+    private fun shouldLaunchExternalInNewTask(intent: Intent): Boolean {
+        if ((intent.flags and Intent.FLAG_ACTIVITY_NEW_TASK) != 0) return false
+        if (intent.component?.packageName == packageName) return false
+        if (intent.`package` == packageName) return false
+        if (intent.action == Intent.ACTION_CHOOSER) return false
+        if (intent.hasExtra("android.support.customtabs.extra.SESSION")) return false
+        return true
+    }
+
     /// Android's per-app language screen for ObtainX (Android 13+), or null on
     /// a device without one to open (some TV builds). Where it exists, it
     /// replaces ObtainX's own language list (lib/services/app_language.dart).
@@ -511,6 +536,66 @@ class MainActivity : FlutterActivity() {
         }
         return createConfigurationContext(
             Configuration(resources.configuration).apply { setLocale(locale) },
+        )
+    }
+
+    private fun resolveSystemFirstDayOfWeek(
+        config: Configuration = resources.configuration,
+    ): Int? {
+        fun unicodeFirstDayIndex(locale: Locale?): Int? =
+            when (locale?.getUnicodeLocaleType("fw")?.lowercase(Locale.ROOT)) {
+                "sun" -> 0
+                "mon" -> 1
+                "tue" -> 2
+                "wed" -> 3
+                "thu" -> 4
+                "fri" -> 5
+                "sat" -> 6
+                else -> null
+            }
+        if (!config.locales.isEmpty) {
+            unicodeFirstDayIndex(config.locales[0])?.let { return it }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val managerLocales = getSystemService(LocaleManager::class.java)?.systemLocales
+            if (managerLocales != null && !managerLocales.isEmpty) {
+                unicodeFirstDayIndex(managerLocales[0])?.let { return it }
+            }
+        }
+        unicodeFirstDayIndex(Locale.getDefault(Locale.Category.FORMAT))?.let { return it }
+        val systemLocales = Resources.getSystem().configuration.locales
+        if (!systemLocales.isEmpty) {
+            unicodeFirstDayIndex(systemLocales[0])?.let { return it }
+        }
+        val effectiveLocales = dateOrderContext().resources.configuration.locales
+        val calendarLocale = if (!effectiveLocales.isEmpty) effectiveLocales[0] else Locale.getDefault()
+        val firstDay = android.icu.util.Calendar.getInstance(calendarLocale).firstDayOfWeek
+        return if (firstDay in android.icu.util.Calendar.SUNDAY..android.icu.util.Calendar.SATURDAY) {
+            firstDay - android.icu.util.Calendar.SUNDAY
+        } else {
+            null
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val channel = deviceAppsChannel ?: return
+        val dateOrder = try {
+            String(DateFormat.getDateFormatOrder(dateOrderContext()))
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+        val firstDay = try {
+            resolveSystemFirstDayOfWeek(newConfig)
+        } catch (_: Exception) {
+            null
+        }
+        channel.invokeMethod(
+            "onSystemDateSettingsChanged",
+            mapOf(
+                "dateFormatOrder" to dateOrder,
+                "firstDayOfWeek" to firstDay,
+            ),
         )
     }
 
@@ -578,10 +663,11 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
-        MethodChannel(
+        deviceAppsChannel = MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             DEVICE_APPS_CHANNEL,
-        ).setMethodCallHandler { call, result ->
+        ).also { channel ->
+            channel.setMethodCallHandler { call, result ->
             when (call.method) {
                 "getApplicationLabels" -> {
                     val packageNames = call.argument<List<String>>("packageNames")
@@ -706,6 +792,18 @@ class MainActivity : FlutterActivity() {
                         },
                     )
                 }
+                "firstDayOfWeek" -> {
+                    // 0 = Sunday .. 6 = Saturday, honoring Android 14+ Regional
+                    // preferences ("First day of week") and falling back to the
+                    // effective locale's calendar default.
+                    result.success(
+                        try {
+                            resolveSystemFirstDayOfWeek()
+                        } catch (_: Exception) {
+                            null
+                        },
+                    )
+                }
                 "appLanguageSettingsAvailable" -> {
                     result.success(appLanguageSettingsIntent() != null)
                 }
@@ -739,6 +837,7 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+        }
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             POWER_CHANNEL,
@@ -758,85 +857,12 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
-        MethodChannel(
-            flutterEngine.dartExecutor.binaryMessenger,
-            STORAGE_CHANNEL,
-        ).setMethodCallHandler { call, result ->
-            when (call.method) {
-                "openPersistedDocumentTree" -> {
-                    openPersistedDocumentTree(call.argument<String>("initialUri"), result)
-                }
-                "hasPersistedDocumentTreePermission" -> {
-                    result.success(
-                        hasPersistedDocumentTreePermission(call.argument<String>("uri")),
-                    )
-                }
-                "deleteDocument" -> {
-                    val uriString = call.argument<String>("uri")
-                    if (uriString.isNullOrBlank()) {
-                        result.success(false)
-                    } else {
-                        storageExecutor.execute {
-                            val deleted = try {
-                                DocumentsContract.deleteDocument(
-                                    contentResolver,
-                                    Uri.parse(uriString),
-                                )
-                            } catch (_: Exception) {
-                                false
-                            }
-                            mainHandler.post { result.success(deleted) }
-                        }
-                    }
-                }
-                "findDocument" -> {
-                    val treeUri = call.argument<String>("treeUri")
-                    val displayName = call.argument<String>("displayName")
-                    if (treeUri.isNullOrBlank() || displayName.isNullOrEmpty()) {
-                        result.success(null)
-                    } else {
-                        storageExecutor.execute {
-                            try {
-                                val found = findChildDocument(Uri.parse(treeUri), displayName)
-                                mainHandler.post { result.success(found?.toString()) }
-                            } catch (e: Exception) {
-                                mainHandler.post {
-                                    result.error("FIND_DOCUMENT_FAILED", e.message ?: e.javaClass.name, null)
-                                }
-                            }
-                        }
-                    }
-                }
-                "copyFileToDocument" -> {
-                    val path = call.argument<String>("path")
-                    val treeUri = call.argument<String>("treeUri")
-                    val displayName = call.argument<String>("displayName")
-                    val mimeType = call.argument<String>("mimeType")
-                    if (path.isNullOrBlank() || treeUri.isNullOrBlank() ||
-                        displayName.isNullOrEmpty() || mimeType.isNullOrBlank()
-                    ) {
-                        result.success(false)
-                    } else {
-                        storageExecutor.execute {
-                            try {
-                                val copied = copyFileToDocument(
-                                    File(path),
-                                    Uri.parse(treeUri),
-                                    displayName,
-                                    mimeType,
-                                )
-                                mainHandler.post { result.success(copied) }
-                            } catch (e: Exception) {
-                                mainHandler.post {
-                                    result.error("COPY_TO_DOCUMENT_FAILED", e.message ?: e.javaClass.name, null)
-                                }
-                            }
-                        }
-                    }
-                }
-                else -> result.notImplemented()
-            }
-        }
+        SafStorageChannel.attach(
+            context = applicationContext,
+            flutterEngine = flutterEngine,
+            openPersistedDocumentTree = ::openPersistedDocumentTree,
+        )
+        UserCaStoreChannel.attach(flutterEngine)
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             NOTIFICATIONS_CHANNEL,
@@ -846,6 +872,13 @@ class MainActivity : FlutterActivity() {
                 when (call.method) {
                     "consumePendingDownloadCancels" -> {
                         result.success(consumePendingDownloadCancels())
+                    }
+                    "setNotificationAccentColor" -> {
+                        val color = call.argument<Number>("color")?.toInt()
+                        if (color != null) {
+                            setNotificationAccentColor(this, color)
+                        }
+                        result.success(null)
                     }
                     "showDownloadProgressNotification" -> {
                         try {
@@ -965,6 +998,7 @@ class MainActivity : FlutterActivity() {
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         resetNotificationChannel(null)
         installerChannel = null
+        deviceAppsChannel = null
         super.cleanUpFlutterEngine(flutterEngine)
     }
 
@@ -1028,92 +1062,6 @@ class MainActivity : FlutterActivity() {
             ?.toString()
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
-    }
-
-    /// The ID of the folder [treeUri] names: the tree's root, or, for a
-    /// document URI inside the tree, that document (as DocumentFile.fromTreeUri
-    /// reads it).
-    private fun treeFolderDocumentId(treeUri: Uri): String =
-        if (DocumentsContract.isDocumentUri(this, treeUri)) {
-            DocumentsContract.getDocumentId(treeUri)
-        } else {
-            DocumentsContract.getTreeDocumentId(treeUri)
-        }
-
-    /// The child named [displayName] of the folder [treeUri] names, or null.
-    /// One query: DocumentFile.findFile makes one more for each child's name.
-    /// Runs on [storageExecutor].
-    private fun findChildDocument(treeUri: Uri, displayName: String): Uri? {
-        val children = DocumentsContract.buildChildDocumentsUriUsingTree(
-            treeUri,
-            treeFolderDocumentId(treeUri),
-        )
-        val projection = arrayOf(
-            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-        )
-        contentResolver.query(children, projection, null, null, null)?.use { cursor ->
-            while (cursor.moveToNext()) {
-                if (cursor.getString(1) == displayName) {
-                    return DocumentsContract.buildDocumentUriUsingTree(treeUri, cursor.getString(0))
-                }
-            }
-        }
-        return null
-    }
-
-    /// Copies [source] into the folder [treeUri] names as [displayName],
-    /// replacing a document of that name. False when the provider creates no
-    /// document; throws when the copy fails, after deleting what it wrote.
-    /// Runs on [storageExecutor].
-    private fun copyFileToDocument(
-        source: File,
-        treeUri: Uri,
-        displayName: String,
-        mimeType: String,
-    ): Boolean {
-        findChildDocument(treeUri, displayName)?.let { existing ->
-            // As before: a document that won't go leaves the new one to take
-            // a numbered name.
-            try {
-                DocumentsContract.deleteDocument(contentResolver, existing)
-            } catch (_: Exception) {
-            }
-        }
-        val folder = DocumentsContract.buildDocumentUriUsingTree(
-            treeUri,
-            treeFolderDocumentId(treeUri),
-        )
-        val created = DocumentsContract.createDocument(
-            contentResolver,
-            folder,
-            mimeType,
-            displayName,
-        ) ?: return false
-        try {
-            val output = contentResolver.openOutputStream(created, "w")
-                ?: throw IOException("No output stream for $created")
-            output.use { out -> source.inputStream().use { it.copyTo(out) } }
-        } catch (e: Exception) {
-            try {
-                DocumentsContract.deleteDocument(contentResolver, created)
-            } catch (_: Exception) {
-            }
-            throw e
-        }
-        return true
-    }
-
-    private fun hasPersistedDocumentTreePermission(uriString: String?): Boolean {
-        if (uriString.isNullOrBlank()) {
-            return false
-        }
-        val uri = Uri.parse(uriString)
-        return contentResolver.persistedUriPermissions.any { persistedPermission ->
-            persistedPermission.uri == uri &&
-                persistedPermission.isReadPermission &&
-                persistedPermission.isWritePermission
-        }
     }
 
     // DocumentsUI resolves EXTRA_INITIAL_URI as a *document* URI, but a picked folder is persisted
@@ -1302,8 +1250,10 @@ class MainActivity : FlutterActivity() {
         } else {
             null
         }
+        val accentColor = getNotificationAccentColor(this)
         val builder = Notification.Builder(this, channelCode)
             .setSmallIcon(R.drawable.ic_notification)
+            .setColor(accentColor)
             .setContentTitle(title)
             .setContentText(message)
             .setContentIntent(contentIntent)
@@ -1318,7 +1268,12 @@ class MainActivity : FlutterActivity() {
                 progressStyle
                     .setStyledByProgress(true)
                     .setProgress(progressPercent.coerceIn(0, 100))
-                    .setProgressSegments(listOf(Notification.ProgressStyle.Segment(100)))
+                    .setProgressSegments(
+                        listOf(
+                            Notification.ProgressStyle.Segment(100)
+                                .setColor(accentColor),
+                        ),
+                    )
             }
             builder
                 .setStyle(progressStyle)
@@ -1751,6 +1706,38 @@ class MainActivity : FlutterActivity() {
             flags = installFlag or Intent.FLAG_ACTIVITY_NEW_TASK
             if (!targetPackage.isNullOrEmpty() && !targetActivity.isNullOrEmpty()) {
                 component = ComponentName(targetPackage, targetActivity)
+            } else if (!targetPackage.isNullOrEmpty()) {
+                setPackage(targetPackage)
+            }
+        }
+
+        // If a saved external installer activity was renamed or removed after the
+        // installer app updated, fall back to package-only resolution so Android
+        // picks the package's current install activity instead of crashing with
+        // ActivityNotFoundException.
+        if (!targetPackage.isNullOrEmpty()) {
+            val resolvedExplicit = packageManager.resolveActivity(intent, 0)
+            if (resolvedExplicit == null) {
+                intent.component = null
+                intent.setPackage(targetPackage)
+                var resolvedFallback = packageManager.resolveActivity(intent, 0)
+                if (resolvedFallback == null &&
+                    contentUris.size == 1 &&
+                    primaryMime == APK_MIME
+                ) {
+                    intent.action = Intent.ACTION_INSTALL_PACKAGE
+                    resolvedFallback = packageManager.resolveActivity(intent, 0)
+                    if (resolvedFallback == null) {
+                        intent.action = Intent.ACTION_VIEW
+                    }
+                }
+                if (resolvedFallback == null) {
+                    for (releaseFile in releaseFiles) {
+                        try { releaseFile.delete() } catch (_: Exception) { }
+                    }
+                    methodResult.error("EXTERNAL_INSTALLER_NOT_FOUND", targetPackage, null)
+                    return
+                }
             }
         }
 
@@ -1859,6 +1846,27 @@ class MainActivity : FlutterActivity() {
         handler.post {
             try {
                 startActivity(intent)
+            } catch (ex: ActivityNotFoundException) {
+                if (installWatcher === sessionWatcher && !sessionWatcher.responded) {
+                    val code = if (!targetPackage.isNullOrEmpty()) {
+                        "EXTERNAL_INSTALLER_NOT_FOUND"
+                    } else {
+                        "INSTALL_ERROR"
+                    }
+                    val message = if (!targetPackage.isNullOrEmpty()) {
+                        targetPackage
+                    } else {
+                        ex.message
+                    }
+                    completeThirdPartyInstallSession(
+                        sessionWatcher,
+                        InstallSessionOutcome.Error(code, message),
+                    )
+                } else {
+                    for (releaseFile in releaseFiles) {
+                        try { releaseFile.delete() } catch (_: Exception) { }
+                    }
+                }
             } catch (ex: Exception) {
                 if (installWatcher === sessionWatcher && !sessionWatcher.responded) {
                     completeThirdPartyInstallSession(

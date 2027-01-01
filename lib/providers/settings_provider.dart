@@ -23,6 +23,14 @@ import 'package:device_info_plus/device_info_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shared_storage/shared_storage.dart' as saf;
 
+/// Persisted rate-limit cooldown state for a single app in background checks.
+class BgRateLimitBackoff {
+  const BgRateLimitBackoff({required this.until, required this.attempts});
+
+  final DateTime until;
+  final int attempts;
+}
+
 String obtainiumTempId = 'kyure001_obtainXthor_${GitHub().hosts[0]}';
 String obtainiumId = 'dev.kyure.obtainxthor';
 String obtainiumUrl = 'https://github.com/kyure001/obtainXthor';
@@ -245,12 +253,12 @@ const Set<String> droppedUpstreamSettingKeys = {
   'collapseGroupsOnStartup',
   'appListDensity',
   'exportInstalledOnly',
-  // v1.7.4 sync: category "skip update checks" (D7), Cronet's Android
-  // certificate store and its DCL warning (D1), and upstream's Shizuku
-  // sub-backend (ObtainX has Dhizuku as its own mode; backups map it on
-  // import before this skip applies).
+  // v1.7.4 sync: category "skip update checks" (D7), Cronet's DCL warning
+  // (D1; `useAndroidCertStore` is now supported on dart:io via
+  // UserCaStoreChannel), and upstream's Shizuku sub-backend (ObtainX has
+  // Dhizuku as its own mode; backups map it on import before this skip
+  // applies).
   'categoriesExcludedFromChecks',
-  'useAndroidCertStore',
   'dclWarningShown',
   'shizukuInstallerMode',
   // v1.7.5 sync: the opt-in refresh button (ObtainX refreshes on a tap of the
@@ -263,14 +271,29 @@ const Set<String> droppedUpstreamSettingKeys = {
 class SettingsProvider with ChangeNotifier {
   SharedPreferences? prefs;
   String? defaultAppDir;
-  // One-time-init guard. [initializeSettings] runs schema migrations plus two
-  // native round-trips (DeviceInfoPlugin.androidInfo, getAppStorageDir) that
-  // never change for the process lifetime, yet it is called more than once on
-  // the same instance during cold start (from main() and again from the
-  // AppsProvider constructor). Re-running that work needlessly delayed the
-  // first frame; subsequent calls now just refresh the (cached) prefs handle
-  // and notify, skipping the expensive one-time work.
+  // One-time-init guard per instance.
   bool _settingsInitialized = false;
+  // Process-lifetime caches shared across SettingsProvider instances.
+  // App sources frequently construct short-lived SettingsProvider() objects to
+  // read preferences during update checks; caching these immutable process
+  // values and migration state avoids repeating platform-channel round-trips
+  // (getAppStorageDir, DeviceInfoPlugin, UserCaStore) and migration scans on
+  // every HTTP request.
+  static SharedPreferences? _migrationsRunForPrefs;
+  static String? _cachedDefaultAppDir;
+  static bool? _cachedIsTV;
+  static bool? _configuredUserCaEnabled;
+  static String? _configuredUserCaCacheDir;
+
+  @visibleForTesting
+  static void resetProcessCachesForTesting() {
+    _migrationsRunForPrefs = null;
+    _cachedDefaultAppDir = null;
+    _cachedIsTV = null;
+    _configuredUserCaEnabled = null;
+    _configuredUserCaCacheDir = null;
+  }
+
   bool justStarted = true;
   bool isTV = false;
   Brightness _platformBrightness =
@@ -298,10 +321,27 @@ class SettingsProvider with ChangeNotifier {
 
   String sourceUrl = 'https://github.com/kyure001/obtainXthor';
 
+  Future<void> _configureUserCaStoreIfNeeded() async {
+    final bool enabled = useAndroidCertStore;
+    if (_configuredUserCaEnabled == enabled &&
+        _configuredUserCaCacheDir == defaultAppDir) {
+      return;
+    }
+    _configuredUserCaEnabled = enabled;
+    _configuredUserCaCacheDir = defaultAppDir;
+    await HttpService.configureUserCaStore(
+      enabled: enabled,
+      cacheDirPath: defaultAppDir,
+    );
+  }
+
   // Not done in constructor as we want to be able to await it
   Future<void> initializeSettings() async {
     prefs = await SharedPreferences.getInstance();
     _platformBrightness = PlatformDispatcher.instance.platformBrightness;
+    _categoriesMemory = null;
+    _appFoldersMemory = null;
+    _folderViewCache.clear();
     if (_settingsInitialized) {
       // Already fully initialized on this instance — the migrations and native
       // lookups below are one-time work. Just notify so late listeners rebuild.
@@ -309,38 +349,40 @@ class SettingsProvider with ChangeNotifier {
       // top-level mirrors (the global APK filter, haptics) are re-read here
       // too, and the decoded caches are dropped: kept, they would go on
       // answering with the settings from before the import.
-      _categoriesMemory = null;
-      _appFoldersMemory = null;
-      _folderViewCache.clear();
       _globalApkFilterRegExMirror = globalApkFilterRegEx;
       _treatNewAssetSameVersionAsUpdateMirror =
           treatNewAssetSameVersionAsUpdate;
       _tactileFeedbackEnabled = tactileFeedbackEnabled;
       HttpService.setDefaultCertificatePinning(enableCertificatePinning);
+      await _configureUserCaStoreIfNeeded();
       notifyListeners();
       return;
     }
-    _categoriesMemory = null;
-    _appFoldersMemory = null;
-    _folderViewCache.clear();
-    _removeUnusedUpstreamSettings();
-    _removeLegacySettingsSectionState();
-    _migrateProgressiveBlurDefaultForExistingUsers();
-    defaultAppDir = (await getAppStorageDir()).path;
-    _migrateInstallMethodSetting();
-    _migrateExternalInstallerTarget();
-    _migrateSwipeActionPrefs();
-    _syncSwipeActionNameStringsIfMissing();
-    _migrateThemeAccentPrefs();
-    _migrateGroupBySetting();
-    final info = await DeviceInfoPlugin().androidInfo;
-    isTV =
-        info.systemFeatures.contains('android.hardware.type.television') ||
-        info.systemFeatures.contains('android.software.leanback');
+    if (!identical(_migrationsRunForPrefs, prefs)) {
+      _removeUnusedUpstreamSettings();
+      _removeLegacySettingsSectionState();
+      _migrateProgressiveBlurDefaultForExistingUsers();
+      _migrateInstallMethodSetting();
+      _migrateExternalInstallerTarget();
+      _migrateSwipeActionPrefs();
+      _syncSwipeActionNameStringsIfMissing();
+      _migrateThemeAccentPrefs();
+      _migrateGroupBySetting();
+      _migrationsRunForPrefs = prefs;
+    }
+    defaultAppDir = _cachedDefaultAppDir ??= (await getAppStorageDir()).path;
+    if (_cachedIsTV == null) {
+      final info = await DeviceInfoPlugin().androidInfo;
+      _cachedIsTV =
+          info.systemFeatures.contains('android.hardware.type.television') ||
+          info.systemFeatures.contains('android.software.leanback');
+    }
+    isTV = _cachedIsTV!;
     _tactileFeedbackEnabled = prefs?.getBool('tactileFeedbackEnabled') ?? true;
     _globalApkFilterRegExMirror = globalApkFilterRegEx;
     _treatNewAssetSameVersionAsUpdateMirror = treatNewAssetSameVersionAsUpdate;
     HttpService.setDefaultCertificatePinning(enableCertificatePinning);
+    await _configureUserCaStoreIfNeeded();
     _settingsInitialized = true;
     notifyListeners();
   }
@@ -351,12 +393,15 @@ class SettingsProvider with ChangeNotifier {
   /// on top of whatever settings happened to be in place before it.
   ///
   /// Re-runs [initializeSettings]'s one-time bootstrap (by clearing the
-  /// [_settingsInitialized] guard) rather than hand-clearing each in-memory
-  /// cache here, so this can't drift out of sync with what a real fresh
-  /// install does.
+  /// [_settingsInitialized] and migration guards) rather than hand-clearing
+  /// each in-memory cache here, so this can't drift out of sync with what a
+  /// real fresh install does.
   Future<void> resetToDefaults() async {
     await prefs?.clear();
     _settingsInitialized = false;
+    _migrationsRunForPrefs = null;
+    _configuredUserCaEnabled = null;
+    _configuredUserCaCacheDir = null;
     await initializeSettings();
   }
 
@@ -422,10 +467,8 @@ class SettingsProvider with ChangeNotifier {
   void _migrateProgressiveBlurDefaultForExistingUsers() {
     if (prefs == null) return;
     if (prefs!.containsKey('progressiveBlurDefaultMigrated')) return;
-    // No longer force-enable blur for existing installs. The default is off
-    // (see progressiveBlurEnabled getter). Users who want blur can enable it
-    // explicitly in Settings. The migration guard is still written so this
-    // block never runs twice.
+    // Progressive blur defaults to on (see progressiveBlurEnabled getter);
+    // this historical marker is kept as a one-time no-op guard.
     prefs!.setBool('progressiveBlurDefaultMigrated', true);
   }
 
@@ -894,9 +937,7 @@ class SettingsProvider with ChangeNotifier {
     notifyListeners();
   }
 
-  // New installs default this off because it can be expensive, but
-  // [_migrateProgressiveBlurDefaultForExistingUsers] preserves the old
-  // implicit enabled default for users upgrading without an explicit pref.
+  // Defaults to on unless [reduceVisualEffects] forces it off.
   bool get progressiveBlurEnabled {
     if (reduceVisualEffects) return false;
     return prefs?.getBool('progressiveBlurEnabled') ?? true;
@@ -904,6 +945,18 @@ class SettingsProvider with ChangeNotifier {
 
   set progressiveBlurEnabled(bool value) {
     prefs?.setBool('progressiveBlurEnabled', value);
+    notifyListeners();
+  }
+
+  // Defaults to off; forced off when [reduceVisualEffects] is enabled while
+  // preserving the user's saved preference for when reduced effects is off.
+  bool get liquidGlassEnabled {
+    if (reduceVisualEffects) return false;
+    return prefs?.getBool('liquidGlassEnabled') ?? false;
+  }
+
+  set liquidGlassEnabled(bool value) {
+    prefs?.setBool('liquidGlassEnabled', value);
     notifyListeners();
   }
 
@@ -1149,6 +1202,62 @@ class SettingsProvider with ChangeNotifier {
     }
   }
 
+  /// Per-app rate-limit backoff for background checks: maps `listingKey` to
+  /// when the app may next be checked and how many consecutive rate-limited
+  /// attempts have occurred. Keeps the 15-minute periodic wake-up from
+  /// re-hitting a rate-limited host inside its cooldown window without
+  /// scheduling separate WorkManager retry tasks (#445).
+  Map<String, BgRateLimitBackoff> get bgRateLimitBackoff {
+    final String? raw = prefs?.getString('bgRateLimitBackoff');
+    if (raw == null || raw.isEmpty) return <String, BgRateLimitBackoff>{};
+    try {
+      final Object? decoded = jsonDecode(raw);
+      if (decoded is! Map) return <String, BgRateLimitBackoff>{};
+      final Map<String, BgRateLimitBackoff> result = {};
+      decoded.forEach((Object? key, Object? value) {
+        if (key is! String || value is! Map) return;
+        final Object? untilMs = value['u'];
+        final Object? attempts = value['a'];
+        if (untilMs is int && attempts is int) {
+          result[key] = BgRateLimitBackoff(
+            until: DateTime.fromMillisecondsSinceEpoch(untilMs),
+            attempts: attempts,
+          );
+        }
+      });
+      return result;
+    } catch (_) {
+      return <String, BgRateLimitBackoff>{};
+    }
+  }
+
+  set bgRateLimitBackoff(Map<String, BgRateLimitBackoff> backoff) {
+    if (backoff.isEmpty) {
+      if (prefs?.containsKey('bgRateLimitBackoff') ?? false) {
+        prefs?.remove('bgRateLimitBackoff');
+      }
+      return;
+    }
+    final Map<String, Map<String, int>> encoded = {
+      for (final MapEntry<String, BgRateLimitBackoff> entry in backoff.entries)
+        entry.key: {
+          'u': entry.value.until.millisecondsSinceEpoch,
+          'a': entry.value.attempts,
+        },
+    };
+    prefs?.setString('bgRateLimitBackoff', jsonEncode(encoded));
+  }
+
+  /// Whether the one-time cleanup of legacy orphaned `retry_*` WorkManager
+  /// tasks (#445) has run on this install.
+  bool get wmLegacyRetryTasksCleared {
+    return prefs?.getBool('wmLegacyRetryTasksCleared') ?? false;
+  }
+
+  set wmLegacyRetryTasksCleared(bool value) {
+    prefs?.setBool('wmLegacyRetryTasksCleared', value);
+  }
+
   bool get checkOnStart {
     return prefs?.getBool('checkOnStart') ?? false;
   }
@@ -1236,7 +1345,9 @@ class SettingsProvider with ChangeNotifier {
   }
 
   bool get updateButtonsAtTopOfAppPage {
-    return prefs?.getBool('updateButtonsAtTopOfAppPage') ?? false;
+    // On by default on TV: a remote reaches the end of the page only by going
+    // through every control on it, and Skip is the last one there.
+    return prefs?.getBool('updateButtonsAtTopOfAppPage') ?? isTV;
   }
 
   set updateButtonsAtTopOfAppPage(bool value) {
@@ -2020,13 +2131,15 @@ class SettingsProvider with ChangeNotifier {
         _lastApkSaveDirAccessWarningAt = now;
     }
 
-    showAppToast(
+    showError(
       tr(switch (kind) {
         SafFolderKind.export => 'exportFolderAccessUnavailable',
         SafFolderKind.apkSave => 'apkSaveFolderAccessUnavailable',
       }),
-      type: ToastType.error,
-      duration: const Duration(seconds: 5),
+      fixTarget: switch (kind) {
+        SafFolderKind.export => AppFixTarget.backupExportFolder,
+        SafFolderKind.apkSave => AppFixTarget.backupApkSaveFolder,
+      },
     );
   }
 
@@ -2415,6 +2528,26 @@ class SettingsProvider with ChangeNotifier {
     notifyListeners();
   }
 
+  /// Opt-in: trust user-installed CA certificates from Android's
+  /// `AndroidCAStore` in `dart:io` requests (does not bypass pinned hosts
+  /// when [enableCertificatePinning] is enabled).
+  bool get useAndroidCertStore {
+    return prefs?.getBool('useAndroidCertStore') ?? false;
+  }
+
+  set useAndroidCertStore(bool val) {
+    prefs?.setBool('useAndroidCertStore', val);
+    _configuredUserCaEnabled = val;
+    _configuredUserCaCacheDir = defaultAppDir;
+    unawaited(
+      HttpService.configureUserCaStore(
+        enabled: val,
+        cacheDirPath: defaultAppDir,
+      ),
+    );
+    notifyListeners();
+  }
+
   bool get shizukuPretendToBeGooglePlay {
     return prefs?.getBool('shizukuPretendToBeGooglePlay') ?? false;
   }
@@ -2486,6 +2619,26 @@ class SettingsProvider with ChangeNotifier {
 
   void selectionClick() {
     if (tactileFeedbackEnabled) HapticFeedback.selectionClick();
+  }
+
+  static const String twoPaneSplitRatioKey = 'twoPaneSplitRatio';
+  static const double twoPaneSplitRatioDefault = 3 / 7;
+  static const double twoPaneSplitRatioMin = 0.30;
+  static const double twoPaneSplitRatioMax = 0.70;
+
+  double get twoPaneSplitRatio {
+    final double raw =
+        prefs?.getDouble(twoPaneSplitRatioKey) ?? twoPaneSplitRatioDefault;
+    if (raw.isNaN || !raw.isFinite) return twoPaneSplitRatioDefault;
+    return raw.clamp(twoPaneSplitRatioMin, twoPaneSplitRatioMax);
+  }
+
+  set twoPaneSplitRatio(double ratio) {
+    final double clamped = (ratio.isNaN || !ratio.isFinite)
+        ? twoPaneSplitRatioDefault
+        : ratio.clamp(twoPaneSplitRatioMin, twoPaneSplitRatioMax);
+    prefs?.setDouble(twoPaneSplitRatioKey, clamped);
+    notifyListeners();
   }
 
   bool get alwaysUsePhoneLayout {

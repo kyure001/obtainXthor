@@ -7,11 +7,14 @@ import 'package:flutter/services.dart';
 import 'package:obtainium/app_distribution.dart';
 import 'package:obtainium/app_ui_scaling.dart';
 import 'package:obtainium/components/legacy_material_bridge.dart';
-import 'package:obtainium/components/ui_widgets.dart' show TvPopupFocusObserver;
+import 'package:obtainium/components/liquid_glass_surface.dart'
+    show AppAlertDialog, liquidGlassFallbackColor, showAppDialog;
+import 'package:obtainium/components/tv_focus.dart'
+    show TvFocusHighlight, TvPopupFocusObserver;
 import 'package:obtainium/pages/home.dart';
 import 'package:obtainium/custom_errors.dart' show setAppLocale;
 import 'package:obtainium/date_time_format.dart'
-    show DeviceDateOrderScope, setSystemDateOrder;
+    show DeviceDateOrderScope, setSystemDateOrder, setSystemFirstDayOfWeek;
 import 'package:obtainium/services/app_language.dart';
 import 'package:obtainium/services/bulk_import_service.dart'
     show BulkImportService;
@@ -23,6 +26,7 @@ import 'package:obtainium/theme/app_switch_theme.dart';
 import 'package:obtainium/theme.dart';
 import 'package:obtainium/providers/apps_provider.dart';
 import 'package:obtainium/providers/logs_provider.dart';
+import 'package:obtainium/providers/update_history_provider.dart';
 import 'package:obtainium/providers/notifications_provider.dart';
 import 'package:obtainium/providers/settings_provider.dart';
 import 'package:obtainium/providers/source_provider.dart';
@@ -170,23 +174,40 @@ const _workManagerTaskName = 'obtainiumBgUpdateCheck';
 /// interval later (#317). It is also the shortest period WorkManager allows.
 const Duration _backgroundWakePeriod = Duration(minutes: 15);
 
+/// Executes a single WorkManager background task invocation.
+///
+/// Always returns `true` even on unhandled exceptions so `workmanager_android`
+/// finishes the job (`Result.success()`) instead of triggering WorkManager's
+/// unbounded `Result.retry()` loop with unchanged `inputData` (#445). The
+/// 15-minute periodic wake-up provides bounded recovery.
+@visibleForTesting
+Future<bool> runWorkManagerTask(
+  Map<String, dynamic>? inputData, {
+  Future<void> Function(String taskId, Map<String, dynamic>? params)? runCheck,
+  LogsProvider? logs,
+}) async {
+  final LogsProvider bgLogs = logs ?? LogsProvider();
+  final Future<void> Function(String taskId, Map<String, dynamic>? params)
+  execute = runCheck ?? bgUpdateCheck;
+  try {
+    final String taskId = 'wm_${DateTime.now().millisecondsSinceEpoch}';
+    await execute(taskId, inputData);
+    return true;
+  } catch (e, stack) {
+    try {
+      await bgLogs.add(
+        'WorkManager callback crashed: $e\n$stack',
+        level: LogLevel.error,
+      );
+    } catch (_) {}
+    return true;
+  }
+}
+
 @pragma('vm:entry-point')
 void callbackDispatcher() {
   Workmanager().executeTask((taskName, inputData) async {
-    final logs = LogsProvider();
-    try {
-      final taskId = 'wm_${DateTime.now().millisecondsSinceEpoch}';
-      await bgUpdateCheck(taskId, inputData);
-      return true;
-    } catch (e, stack) {
-      unawaited(
-        logs.add(
-          'WorkManager callback crashed: $e\n$stack',
-          level: LogLevel.error,
-        ),
-      );
-      return false;
-    }
+    return runWorkManagerTask(inputData);
   });
 }
 
@@ -300,6 +321,7 @@ void main() async {
     Workmanager().initialize(callbackDispatcher),
     // Before the first frame, so no date is drawn in the wrong order (#355).
     BulkImportService.dateFormatOrder().then(setSystemDateOrder),
+    BulkImportService.firstDayOfWeek().then(setSystemFirstDayOfWeek),
     AppLanguage.init(),
   ]);
   // Before the first frame, so a language picked in the in-app list shows
@@ -325,12 +347,17 @@ void main() async {
   // frame and left the home list stuck behind a spinner). Settings are already
   // initialized above, so the ctor's initializeSettings() call hits its fast
   // path (no duplicate migrations / native lookups).
-  final appsProvider = AppsProvider(settingsProvider: settingsProvider);
+  final updateHistoryProvider = UpdateHistoryProvider();
+  final appsProvider = AppsProvider(
+    settingsProvider: settingsProvider,
+    updateHistoryProvider: updateHistoryProvider,
+  );
   runApp(
     MultiProvider(
       providers: [
         ChangeNotifierProvider.value(value: appsProvider),
         ChangeNotifierProvider.value(value: settingsProvider),
+        ChangeNotifierProvider.value(value: updateHistoryProvider),
         Provider(create: (context) => np),
         Provider(create: (context) => LogsProvider()),
       ],
@@ -421,9 +448,24 @@ class _ObtainiumState extends State<Obtainium> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    BulkImportService.setSystemDateSettingsListener(
+      onDateOrder: setSystemDateOrder,
+      onFirstDayOfWeek: setSystemFirstDayOfWeek,
+    );
     WidgetsBinding.instance.addPostFrameCallback((_) {
       requestNonOptionalPermissions();
     });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    super.didChangeAppLifecycleState(state);
+    if (state == AppLifecycleState.resumed) {
+      unawaited(BulkImportService.dateFormatOrder().then(setSystemDateOrder));
+      unawaited(
+        BulkImportService.firstDayOfWeek().then(setSystemFirstDayOfWeek),
+      );
+    }
   }
 
   /// The phone's language or region, or ObtainX's language in Android's
@@ -435,6 +477,7 @@ class _ObtainiumState extends State<Obtainium> with WidgetsBindingObserver {
   void didChangeLocales(List<Locale>? locales) {
     super.didChangeLocales(locales);
     unawaited(BulkImportService.dateFormatOrder().then(setSystemDateOrder));
+    unawaited(BulkImportService.firstDayOfWeek().then(setSystemFirstDayOfWeek));
     final SettingsProvider settings = context.read<SettingsProvider>();
     AppLanguage.onSystemLocaleChanged(settings);
     if (settings.forcedLocale == null) {
@@ -487,6 +530,17 @@ class _ObtainiumState extends State<Obtainium> with WidgetsBindingObserver {
             unmeteredNetworkToRegister == null) {
           break;
         }
+        final SettingsProvider? settingsProvider = mounted
+            ? context.read<SettingsProvider>()
+            : null;
+        if (settingsProvider != null &&
+            settingsProvider.prefs != null &&
+            !settingsProvider.wmLegacyRetryTasksCleared) {
+          // One-time cleanup on upgrade from builds that scheduled untagged
+          // `retry_*` one-off WorkManager tasks (#445).
+          await Workmanager().cancelAll();
+          settingsProvider.wmLegacyRetryTasksCleared = true;
+        }
         await Workmanager().registerPeriodicTask(
           _workManagerTaskName,
           _workManagerTaskName,
@@ -510,7 +564,7 @@ class _ObtainiumState extends State<Obtainium> with WidgetsBindingObserver {
           // flight. A late register would otherwise restore the old constraints
           // after cancel, so undo it and apply whatever is desired now.
           if (_desiredIntervalMinutes == null) {
-            await Workmanager().cancelByUniqueName(_workManagerTaskName);
+            await Workmanager().cancelAll();
           }
           continue;
         }
@@ -532,7 +586,15 @@ class _ObtainiumState extends State<Obtainium> with WidgetsBindingObserver {
     _scheduledIntervalMinutes = null;
     _scheduledRequiresCharging = null;
     _scheduledUnmeteredNetwork = null;
-    await Workmanager().cancelByUniqueName(_workManagerTaskName);
+    await Workmanager().cancelAll();
+    if (mounted) {
+      final SettingsProvider settingsProvider = context
+          .read<SettingsProvider>();
+      if (settingsProvider.prefs != null &&
+          !settingsProvider.wmLegacyRetryTasksCleared) {
+        settingsProvider.wmLegacyRetryTasksCleared = true;
+      }
+    }
   }
 
   Future<void> requestNonOptionalPermissions() async {
@@ -557,10 +619,10 @@ class _ObtainiumState extends State<Obtainium> with WidgetsBindingObserver {
     }
     final BuildContext? dialogContext = globalNavigatorKey.currentContext;
     if (dialogContext == null || !dialogContext.mounted) return;
-    final bool? openSettings = await showDialog<bool>(
+    final bool? openSettings = await showAppDialog<bool>(
       context: dialogContext,
       builder: (BuildContext alertContext) {
-        return AlertDialog(
+        return AppAlertDialog(
           title: Text(tr('batteryOptimizationWarningTitle')),
           contentPadding: appDialogContentPadding,
           content: Text(tr('batteryOptimizationWarningBody')),
@@ -581,7 +643,14 @@ class _ObtainiumState extends State<Obtainium> with WidgetsBindingObserver {
       },
     );
     if (openSettings == true) {
-      await FlutterForegroundTask.openIgnoreBatteryOptimizationSettings();
+      // Show the system "always run in background?" prompt, which grants the
+      // exemption isIgnoringBatteryOptimizations actually checks. Fall back to
+      // the settings page if the prompt can't be shown or isn't accepted.
+      final bool granted =
+          await FlutterForegroundTask.requestIgnoreBatteryOptimization();
+      if (!granted) {
+        await FlutterForegroundTask.openIgnoreBatteryOptimizationSettings();
+      }
     }
   }
 
@@ -737,17 +806,32 @@ class _ObtainiumState extends State<Obtainium> with WidgetsBindingObserver {
   // cached, so the map lookup hits by identity and stays bounded to the live
   // light/dark pair (see the clear() above).
   String? _appThemeCacheFont;
+  bool? _appThemeCacheLiquidGlass;
   final Map<ColorScheme, ThemeData> _appThemeCache = {};
 
-  ThemeData _resolveAppThemeData(ColorScheme scheme, String? fontFamily) {
-    if (_appThemeCacheFont != fontFamily) {
+  ThemeData _resolveAppThemeData(
+    ColorScheme scheme,
+    String? fontFamily, {
+    required bool liquidGlassEnabled,
+  }) {
+    if (_appThemeCacheFont != fontFamily ||
+        _appThemeCacheLiquidGlass != liquidGlassEnabled) {
       _appThemeCache.clear();
       _appThemeCacheFont = fontFamily;
+      _appThemeCacheLiquidGlass = liquidGlassEnabled;
     }
-    return _appThemeCache[scheme] ??= _buildAppThemeData(scheme, fontFamily);
+    return _appThemeCache[scheme] ??= _buildAppThemeData(
+      scheme,
+      fontFamily,
+      liquidGlassEnabled: liquidGlassEnabled,
+    );
   }
 
-  ThemeData _buildAppThemeData(ColorScheme scheme, String? fontFamily) {
+  ThemeData _buildAppThemeData(
+    ColorScheme scheme,
+    String? fontFamily, {
+    required bool liquidGlassEnabled,
+  }) {
     // Best-of-both M3E theme: upstream's shape/motion tokens (RoundedSuperellipse
     // cards/dialogs/fields, stadium buttons/chips, FadeForwards page transitions)
     // via [buildObtainiumTheme], layered with the fork's boosted colour science
@@ -768,9 +852,13 @@ class _ObtainiumState extends State<Obtainium> with WidgetsBindingObserver {
       navigationBarTheme: _navigationBarThemeFor(scheme, base.textTheme),
       segmentedButtonTheme: appSegmentedButtonTheme(scheme),
       switchTheme: appSwitchTheme(scheme),
-      tooltipTheme: _tooltipThemeFor(scheme),
+      tooltipTheme: _tooltipThemeFor(
+        scheme,
+        liquidGlassEnabled: liquidGlassEnabled,
+      ),
       // Fork: tighten dialog action padding + text-button tap target (the "dead
       // space under the dialog action row" fix), keeping the M3E shapes.
+      // Dialogs use AppAlertDialog for full Liquid Glass BackdropFilter blur.
       dialogTheme: appDialogTheme().copyWith(shape: base.dialogTheme.shape),
       textButtonTheme: TextButtonThemeData(
         style: appTextButtonTheme().style!.merge(base.textButtonTheme.style),
@@ -794,12 +882,18 @@ class _ObtainiumState extends State<Obtainium> with WidgetsBindingObserver {
   // pointer routing used to recreate [RawTooltipState] and spam "multiple
   // tickers" framework errors. Call sites that need visible tooltips (e.g.
   // [HelpHintIcon]) set triggerMode explicitly.
-  TooltipThemeData _tooltipThemeFor(ColorScheme scheme) {
-    final Color background = Color.lerp(
+  TooltipThemeData _tooltipThemeFor(
+    ColorScheme scheme, {
+    required bool liquidGlassEnabled,
+  }) {
+    final Color baseBackground = Color.lerp(
       scheme.surfaceContainerHighest,
       scheme.inverseSurface,
       0.18,
     )!;
+    final Color background = liquidGlassEnabled
+        ? liquidGlassFallbackColor(scheme, baseColor: baseBackground)
+        : baseBackground;
     return TooltipThemeData(
       triggerMode: TooltipTriggerMode.manual,
       decoration: ShapeDecoration(
@@ -881,6 +975,7 @@ class _ObtainiumState extends State<Obtainium> with WidgetsBindingObserver {
         s.useBlackTheme,
         s.useGradientBackground,
         s.shadingIntensity,
+        s.liquidGlassEnabled,
         s.theme,
         s.appUiScale,
         s.customFontPath,
@@ -1029,6 +1124,17 @@ class _ObtainiumState extends State<Obtainium> with WidgetsBindingObserver {
               _resolveThemeSchemes(settingsProvider, lightDynamic, darkDynamic);
           final ColorScheme lightColorScheme = schemes.light;
           final ColorScheme darkColorScheme = schemes.dark;
+          // Use the light scheme's primary (Material 3 tone 40) as the
+          // notification accent color: it tracks the active theme / Material
+          // You palette while staying mid-dark enough for high contrast on
+          // Android 16 Live Update / Samsung Now Bar status bar chips.
+          final Color notificationAccent = lightColorScheme.primary;
+          NotificationsProvider.activeAccentColor = notificationAccent;
+          unawaited(
+            NativeFeatures.setNotificationAccentColor(
+              notificationAccent.toARGB32(),
+            ),
+          );
 
           final ColorScheme themeColorScheme =
               settingsProvider.theme == ThemeSettings.dark
@@ -1076,10 +1182,12 @@ class _ObtainiumState extends State<Obtainium> with WidgetsBindingObserver {
           final ThemeData lightTheme = _resolveAppThemeData(
             themeColorScheme,
             appFontFamily,
+            liquidGlassEnabled: settingsProvider.liquidGlassEnabled,
           );
           final ThemeData darkTheme = _resolveAppThemeData(
             darkThemeColorScheme,
             appFontFamily,
+            liquidGlassEnabled: settingsProvider.liquidGlassEnabled,
           );
           return MaterialApp(
             title: 'ObtainX',
@@ -1121,7 +1229,9 @@ class _ObtainiumState extends State<Obtainium> with WidgetsBindingObserver {
                 child: LegacyMaterialBridge(
                   child: AppUiScaler(
                     scale: settingsProvider.appUiScale,
-                    child: child ?? const SizedBox.shrink(),
+                    child: TvFocusHighlight(
+                      child: child ?? const SizedBox.shrink(),
+                    ),
                   ),
                 ),
               );

@@ -9,6 +9,7 @@
 
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -78,6 +79,10 @@ void main() {
           );
         case '/loop':
           await _redirect(request, '/loop');
+        case '/cf-challenge':
+          request.response.statusCode = 403;
+          request.response.headers.set('cf-mitigated', 'challenge');
+          await request.response.close();
         default:
           await _echo(request);
       }
@@ -243,20 +248,67 @@ void main() {
         http.Response('', 403, headers: {'retry-after': '600'}),
       );
       expect((withRetryAfter as RateLimitError).remainingMinutes, 10);
-      for (final headers in [
-        {'x-ratelimit-remaining': '0'},
-        {'cf-mitigated': 'challenge'},
-      ]) {
-        final error = HttpService().getHttpError(
-          http.Response('', 403, headers: headers),
-        );
-        expect(error, isA<RateLimitError>(), reason: '$headers');
-        expect((error as RateLimitError).remainingMinutes, isNull);
-      }
+      final exhaustedQuota = HttpService().getHttpError(
+        http.Response('', 403, headers: {'x-ratelimit-remaining': '0'}),
+      );
+      expect(exhaustedQuota, isA<RateLimitError>());
+      expect((exhaustedQuota as RateLimitError).remainingMinutes, isNull);
       final saysRateLimit = HttpService().getHttpError(
         http.Response('API rate limit exceeded', 403),
       );
       expect(saysRateLimit, isA<RateLimitError>());
+    });
+
+    test('a Cloudflare challenge (403/503 + cf-mitigated: challenge) maps to BotVerificationError', () {
+      for (final statusCode in [403, 503]) {
+        final errorWithHost = HttpService().getHttpError(
+          http.Response(
+            '',
+            statusCode,
+            headers: {'cf-mitigated': 'challenge'},
+            request: http.Request(
+              'GET',
+              Uri.parse('https://dl.pgsharp.com/app.apk'),
+            ),
+          ),
+        );
+        expect(errorWithHost, isA<BotVerificationError>());
+        expect(errorWithHost, isA<RateLimitError>());
+        expect((errorWithHost as RateLimitError).remainingMinutes, isNull);
+        expect(errorWithHost.data['sourceName'], 'dl.pgsharp.com');
+
+        final errorWithoutRequest = HttpService().getHttpError(
+          http.Response('', statusCode, headers: {'cf-mitigated': 'challenge'}),
+        );
+        expect(errorWithoutRequest, isA<BotVerificationError>());
+        expect(errorWithoutRequest.data['sourceName'], 'Cloudflare');
+      }
+    });
+
+    test('errorForFailedStreamResponse maps Cloudflare challenges to BotVerificationError', () async {
+      await HttpOverrides.runWithHttpOverrides(() async {
+        final service = HttpService();
+        final streamed = await service.sourceRequestStreamResponse(
+          'GET',
+          at(origin, '/cf-challenge'),
+          null,
+          const {},
+          certificatePinning: false,
+        );
+        try {
+          final error = HttpService.errorForFailedStreamResponse(
+            streamed.value.value,
+            streamed.key,
+            contextUrl: 'https://api.pgsharp.com/download',
+          );
+          expect(error, isA<BotVerificationError>());
+          expect(error, isA<RateLimitError>());
+          expect(error.data['sourceName'], '127.0.0.1');
+          expect(error.url, 'https://api.pgsharp.com/download');
+        } finally {
+          streamed.value.key.close(force: true);
+        }
+      }, _RealHttp());
     });
 
     test('maps other statuses to a generic HTTP error', () {
@@ -339,5 +391,91 @@ void main() {
       isFalse,
     );
     HttpService.setDefaultCertificatePinning(false);
+  });
+
+  group('HttpService user CA store', () {
+    late Directory tempDir;
+    late Uint8List samplePem;
+
+    setUp(() async {
+      tempDir = await Directory.systemTemp.createTemp('obtainx_user_ca_test_');
+      samplePem = await File('assets/ca-certs/isrg-root-x1.crt').readAsBytes();
+    });
+
+    tearDown(() async {
+      await HttpService.configureUserCaStore(
+        enabled: false,
+        cacheDirPath: tempDir.path,
+      );
+      if (tempDir.existsSync()) {
+        await tempDir.delete(recursive: true);
+      }
+    });
+
+    test(
+      'loads user CAs, caches them, and clears cleanly on disable',
+      () async {
+        await HttpService.configureUserCaStore(
+          enabled: true,
+          cacheDirPath: tempDir.path,
+          loadUserCaPem: () async => samplePem,
+        );
+        final File cacheFile = File(
+          '${tempDir.path}/${HttpService.userCaCacheFileName}',
+        );
+        expect(HttpService.defaultUseAndroidCertStore, isTrue);
+        expect(HttpService.hasLoadedUserCaContext, isTrue);
+        expect(cacheFile.existsSync(), isTrue);
+        expect(await cacheFile.readAsBytes(), samplePem);
+
+        await HttpService.configureUserCaStore(
+          enabled: false,
+          cacheDirPath: tempDir.path,
+        );
+        expect(HttpService.defaultUseAndroidCertStore, isFalse);
+        expect(HttpService.hasLoadedUserCaContext, isFalse);
+        expect(cacheFile.existsSync(), isFalse);
+      },
+    );
+
+    test(
+      'falls back to cached PEM when platform channel is unavailable',
+      () async {
+        final File cacheFile = File(
+          '${tempDir.path}/${HttpService.userCaCacheFileName}',
+        );
+        await cacheFile.writeAsBytes(samplePem, flush: true);
+
+        await HttpService.configureUserCaStore(
+          enabled: true,
+          cacheDirPath: tempDir.path,
+          loadUserCaPem: () async => null,
+        );
+        expect(HttpService.defaultUseAndroidCertStore, isTrue);
+        expect(HttpService.hasLoadedUserCaContext, isTrue);
+      },
+    );
+
+    test('handles empty store and malformed PEM gracefully', () async {
+      final File cacheFile = File(
+        '${tempDir.path}/${HttpService.userCaCacheFileName}',
+      );
+      await cacheFile.writeAsBytes(samplePem, flush: true);
+
+      await HttpService.configureUserCaStore(
+        enabled: true,
+        cacheDirPath: tempDir.path,
+        loadUserCaPem: () async => Uint8List(0),
+      );
+      expect(HttpService.hasLoadedUserCaContext, isFalse);
+      expect(cacheFile.existsSync(), isFalse);
+
+      await HttpService.configureUserCaStore(
+        enabled: true,
+        cacheDirPath: tempDir.path,
+        loadUserCaPem: () async => Uint8List.fromList(utf8.encode('not a pem')),
+      );
+      expect(HttpService.hasLoadedUserCaContext, isFalse);
+    });
   });
 }

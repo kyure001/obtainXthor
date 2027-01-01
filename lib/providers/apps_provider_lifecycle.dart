@@ -5,6 +5,7 @@ import 'dart:math';
 import 'dart:ui' as ui;
 
 import 'package:android_intent_plus/android_intent.dart';
+import 'package:android_intent_plus/flag.dart';
 import 'package:android_package_manager/android_package_manager.dart';
 import 'package:easy_localization/easy_localization.dart';
 import 'package:flutter/foundation.dart';
@@ -15,6 +16,8 @@ import 'package:obtainium/custom_errors.dart';
 import 'package:obtainium/folders/app_folder.dart';
 import 'package:obtainium/providers/logs_provider.dart';
 import 'package:obtainium/components/generated_form_renderer.dart';
+import 'package:obtainium/components/liquid_glass_surface.dart'
+    show showAppDialog;
 import 'package:obtainium/providers/apps_provider.dart';
 import 'package:obtainium/providers/notifications_provider.dart';
 import 'package:obtainium/providers/settings_provider.dart';
@@ -270,6 +273,12 @@ extension AppsProviderLifecycle on AppsProvider {
     if (trackOnly && !isTempId(app)) {
       settings['trackOnlyTemporaryPackageId'] = false;
     }
+    final Object? previousObservedVersionName =
+        app.additionalSettings[observedVersionNameKey];
+    final Object? previousObservedVersionCode =
+        app.additionalSettings[observedVersionCodeKey];
+    final Object? previousLastInstalledTime =
+        app.additionalSettings['lastInstalledTime'];
     var installed = app.installedVersion;
     if (installedInfo == null) {
       settings.remove(observedVersionNameKey);
@@ -277,6 +286,7 @@ extension AppsProviderLifecycle on AppsProvider {
       settings.remove(observedPackageIdKey);
       settings.remove('lastInstalledTime');
       settings.remove(confirmedInstallReleaseKey);
+      clearNeedsAttentionCode(settings, needsAttentionInstallConflict);
       final unverifiable =
           trackOnly &&
           (isTempId(app) ||
@@ -351,10 +361,40 @@ extension AppsProviderLifecycle on AppsProvider {
           pending.matchesPackage(installedInfo)) {
         settings[confirmedInstallReleaseKey] = pending.toJson();
         settings.remove(pendingInstallReleaseKey);
+        clearNeedsAttention(settings);
         if (!app.usesStandardVersionDetection &&
             !app.usesVersionCodeAsOsVersion) {
           installed = pending.version;
         }
+        final App confirmedAppSnapshot = app.copyWith(
+          installedVersion: installed,
+          additionalSettings: settings,
+        );
+        unawaited(
+          recordInstallHistoryEntry(
+            appBeforeInstall: originalApp,
+            appAfterInstall: confirmedAppSnapshot,
+            packageInfo: installedInfo,
+            release: pending,
+          ),
+        );
+      }
+      final bool devicePackageChanged =
+          (previousObservedVersionCode != null &&
+              installedInfo.versionCode != previousObservedVersionCode) ||
+          (previousObservedVersionName != null &&
+              installedInfo.versionName != previousObservedVersionName) ||
+          (previousLastInstalledTime != null &&
+              installedInfo.lastUpdateTime != null &&
+              installedInfo.lastUpdateTime != previousLastInstalledTime);
+      final bool installedMatchesLatest =
+          installed != null &&
+          (installed == app.latestVersion ||
+              compareVersionStrings(installed, app.latestVersion).relation ==
+                  VersionRelation.same);
+      if (devicePackageChanged || installedMatchesLatest) {
+        clearNeedsAttentionCode(settings, needsAttentionInstallConflict);
+        clearNeedsAttentionCode(settings, needsAttentionInstallIncompatible);
       }
     }
     var corrected =
@@ -1938,9 +1978,7 @@ extension AppsProviderLifecycle on AppsProvider {
       );
     }
 
-    final ({String? title, String message})? pageError = appPageErrors.remove(
-      previousListingKey,
-    );
+    final AppPageError? pageError = appPageErrors.remove(previousListingKey);
     if (pageError != null) {
       appPageErrors[newListingKey] = pageError;
     }
@@ -1961,7 +1999,7 @@ extension AppsProviderLifecycle on AppsProvider {
           (a) => a.installedVersion != null && !a.settings.getBool('trackOnly'),
         )
         .isNotEmpty;
-    final Map<String, dynamic>? values = await showDialog(
+    final Map<String, dynamic>? values = await showAppDialog(
       context: context,
       builder: (BuildContext ctx) {
         return GeneratedFormModal(
@@ -2046,6 +2084,10 @@ extension AppsProviderLifecycle on AppsProvider {
   }
 
   Future<void> openAppSettings(String appId) async {
+    // MainActivity.startActivity adds FLAG_ACTIVITY_NEW_TASK for all external
+    // launches; FLAG_ACTIVITY_CLEAR_TOP ensures opening a second app's info
+    // navigates to the new app even when the target task is already open.
+    const List<int> infoFlags = <int>[Flag.FLAG_ACTIVITY_CLEAR_TOP];
     // When enabled, open the app's info in the App Manager app instead of the
     // system settings screen (parity with fork main). Falls back to system
     // settings if App Manager isn't installed or the launch fails.
@@ -2054,6 +2096,7 @@ extension AppsProviderLifecycle on AppsProvider {
         final AndroidIntent intent = AndroidIntent(
           action: 'android.intent.action.VIEW',
           data: 'app-manager://details?id=$appId',
+          flags: infoFlags,
         );
         await intent.launch();
         return;
@@ -2064,6 +2107,7 @@ extension AppsProviderLifecycle on AppsProvider {
     final AndroidIntent intent = AndroidIntent(
       action: 'action_application_details_settings',
       data: 'package:$appId',
+      flags: infoFlags,
     );
     await intent.launch();
   }
@@ -2322,7 +2366,7 @@ extension AppsProviderLifecycle on AppsProvider {
     }
     markAppsChanged();
     notify();
-    unawaited(export(isAuto: true));
+    scheduleAutoExport();
   }
 
   /// Restores apps previously staged by [scheduleDeferredObtainiumRemovals].
@@ -2341,7 +2385,7 @@ extension AppsProviderLifecycle on AppsProvider {
     }
     markAppsChanged();
     notify();
-    unawaited(export(isAuto: true));
+    scheduleAutoExport();
   }
 
   Future<void> _finalizeDeferredObtainiumRemoval(String appId) async {
@@ -2365,7 +2409,7 @@ extension AppsProviderLifecycle on AppsProvider {
       deleteFile(pendingJson);
     }
     await deleteObtainiumAppDiskData([appId], deleteMainJson: false);
-    unawaited(export(isAuto: true));
+    scheduleAutoExport();
     notify();
   }
 

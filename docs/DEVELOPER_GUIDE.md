@@ -577,8 +577,8 @@ cd android
 
 - **Flavours** (`android/app/build.gradle.kts`): `normal` (GitHub releases, `lib/main.dart`)
   and `fdroid` (`lib/main_fdroid.dart`), both with application ID `dev.bikram.obtainx`
-  (debug builds add `.debug`). Pass `--flavor` to `flutter run` / `flutter build`, as
-  `.vscode/launch.json` does. The Flutter Gradle plugin builds `lib/main.dart` unless told
+  (debug builds add `.debug`). Pass `--flavor` to `flutter run` / `flutter build`. The
+  Flutter Gradle plugin builds `lib/main.dart` unless told
   otherwise, so `assembleFdroidDebug` builds the fdroid variant with the normal entry
   point; add `-Ptarget=lib/main_fdroid.dart` for the real thing.
 - **Tests:** `test/` is a large suite of unit and widget tests (goldens in `test/goldens/`).
@@ -588,16 +588,13 @@ cd android
   with `dart format`, but don't reformat untouched code: the fork periodically merges from
   upstream, and churn becomes merge conflicts. Target the current working branch if one
   exists, otherwise `main` (`.github/pull_request_template.md`).
-- **Releases:** `.github/workflows/build.yml` (manual) pins Flutter 3.50.1 to match the
+- **Releases:** `.github/workflows/build.yml` (manual) pins Flutter version to match the
   fdroiddata recipe and builds both flavours per ABI (versionCode `× 10 + 1/2/3` for
   x86_64 / armeabi-v7a / arm64-v8a), signing the fdroid APKs so F-Droid's reproducible
   build can reuse the signature.
 - Several dependencies are **git-pinned to commit SHAs** in `pubspec.yaml`
   (`android_package_installer`, `android_package_manager`, `shared_storage`,
   `shizuku_apk_installer`) — keep them pinned; don't switch to `ref: main`/`ref: master`.
-- `build.sh`, `sign.sh` (prompts for the keystore password) and
-  `.github/workflows/release.yml` are inherited from upstream; `build.sh` and
-  `docker/builder.sh` expect a `.flutter` submodule this repository doesn't contain.
 
 ---
 

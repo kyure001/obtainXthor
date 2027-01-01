@@ -9,6 +9,8 @@ import 'dart:ui';
 import 'package:easy_localization/easy_localization.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:obtainium/components/liquid_glass_surface.dart'
+    show AppAlertDialog;
 import 'package:obtainium/main.dart';
 import 'package:obtainium/providers/settings_provider.dart';
 import 'package:obtainium/theme/app_dialog_theme.dart';
@@ -565,6 +567,10 @@ class NotificationsProvider {
     }
   }
 
+  /// Active theme accent color (light-scheme primary, tone 40) applied to
+  /// Android notifications so icons and accents match the current theme.
+  static Color activeAccentColor = obtainiumThemeColor;
+
   static void Function(String listingKey)? _onOpenAppRequested;
   static String? _pendingOpenAppListingKey;
 
@@ -603,7 +609,7 @@ class NotificationsProvider {
       final content = lines.sublist(1).join('\n');
       globalNavigatorKey.currentState?.push(
         PageRouteBuilder(
-          pageBuilder: (context, _, _) => AlertDialog(
+          pageBuilder: (context, _, _) => AppAlertDialog(
             title: Text(title),
             contentPadding: appDialogContentPadding,
             content: Text(content),
@@ -664,6 +670,7 @@ class NotificationsProvider {
           importance: importance,
           priority:
               importanceToPriority[importance] ?? Priority.defaultPriority,
+          color: activeAccentColor,
           groupKey: '$obtainiumId.$channelCode',
           progress: progPercent ?? 0,
           maxProgress: 100,
